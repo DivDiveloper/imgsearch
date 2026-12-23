@@ -5,7 +5,7 @@ compatibility_date = "2026-04-12"
 
 [[kv_namespaces]]
 binding = "GALLERY_KV"
-id = "REPLACE_WITH_YOUR_KV_ID"
+id = "89388f2935174358b01f87098ee747c5"
 
 [[services]]
 binding = "SEARCH_WORKER"
