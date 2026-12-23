@@ -1,0 +1,12 @@
+name = "imgsearch"
+main = "src/index.js"
+workers_dev = true
+compatibility_date = "2026-04-12"
+
+[[kv_namespaces]]
+binding = "GALLERY_KV"
+id = "REPLACE_WITH_YOUR_KV_ID"
+
+[[services]]
+binding = "SEARCH_WORKER"
+service = "searchworker"
