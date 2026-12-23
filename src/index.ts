@@ -1,9 +1,61 @@
+interface CloudflareKV {
+  get<T = string>(key: string, options?: { type: "json" | "text" }): Promise<T | null>;
+  put(key: string, value: string, options?: { expirationTtl?: number }): Promise<void>;
+  delete(key: string): Promise<void>;
+}
+
+interface Env {
+  GALLERY_KV: CloudflareKV;
+  SEARCH_WORKER?: { fetch(request: Request | string, init?: RequestInit): Promise<Response> };
+  TAVILY_API_KEY?: string;
+}
+
+interface PoolItem {
+  url: string;
+  source: string;
+}
+
+interface DomainStats {
+  pages_scanned: number;
+  valid_galleries: number;
+  sub_gallery_links: number;
+  static_html_pages: number;
+  score?: number;
+}
+
+interface EliteDomain {
+  host: string;
+  score: number;
+}
+
+interface ParsedPage {
+  images: string[];
+  links: string[];
+  isStaticFriendly: boolean;
+  highValueLinksCount: number;
+}
+
+interface GalleryResult {
+  source_site: string;
+  gallery_url: string;
+  image_count: number;
+  images: string[];
+}
+
 const SIX_MONTHS_SECONDS = 180 * 24 * 60 * 60;
 const REFILL_THRESHOLD = 10;
 const IMAGES_PER_REQUEST = 4;
+const MAX_GALLERIES_PER_DOMAIN = 2;
+const SEARCH_SUFFIXES = [
+  "gallery",
+  "photo album",
+  "pictures collection",
+  "images set",
+  "photography",
+];
 
 export default {
-  async fetch(request, env) {
+  async fetch(request: Request, env: Env): Promise<Response> {
     if (!env.GALLERY_KV) {
       return new Response(
         JSON.stringify({ error: "Missing GALLERY_KV binding in wrangler.toml" }),
@@ -20,7 +72,7 @@ export default {
 
     if (request.method === "POST") {
       try {
-        const body = await request.json();
+        const body = (await request.json()) as { query?: unknown; refresh?: unknown };
         if (body.query) userQuery = String(body.query).trim();
         if (body.refresh === true) forceRefresh = true;
       } catch (_) {}
@@ -47,7 +99,8 @@ export default {
         headers: { "Content-Type": "application/json; charset=utf-8" },
       });
     } catch (err) {
-      return new Response(JSON.stringify({ error: err.message }), {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      return new Response(JSON.stringify({ error: errMsg }), {
         status: 500,
         headers: { "Content-Type": "application/json; charset=utf-8" },
       });
@@ -55,7 +108,7 @@ export default {
   },
 };
 
-function fastHash(str) {
+function fastHash(str: string): string {
   let h1 = 0xdeadbeef;
   let h2 = 0x41c6ce57;
   for (let i = 0; i < str.length; i++) {
@@ -68,31 +121,59 @@ function fastHash(str) {
   return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36);
 }
 
-async function isKeyMarked(env, prefix, cleanQuery, targetUrl) {
-  const key = `${prefix}:${cleanQuery}:${fastHash(targetUrl)}`;
+function isRootHomepage(targetUrl: string): boolean {
+  try {
+    const parsed = new URL(targetUrl);
+    return parsed.pathname === "/" || parsed.pathname === "";
+  } catch (_) {
+    return false;
+  }
+}
+
+function buildMarkKey(prefix: "u" | "s", targetUrl: string): string {
+  return `${prefix}:${fastHash(targetUrl)}`;
+}
+
+async function isKeyMarked(env: Env, prefix: "u" | "s", targetUrl: string): Promise<boolean> {
+  // לעולם לא חוסמים את דף הבית הראשי של אתר
+  if (prefix === "s" && isRootHomepage(targetUrl)) {
+    return false;
+  }
+  const key = buildMarkKey(prefix, targetUrl);
   const val = await env.GALLERY_KV.get(key);
   return val !== null;
 }
 
-async function markKeyFor6Months(env, prefix, cleanQuery, targetUrl) {
-  const key = `${prefix}:${cleanQuery}:${fastHash(targetUrl)}`;
+async function markKeyFor6Months(env: Env, prefix: "u" | "s", targetUrl: string): Promise<void> {
+  // לא מסמנים את דף הבית הראשי כחסום
+  if (prefix === "s" && isRootHomepage(targetUrl)) {
+    return;
+  }
+  const key = buildMarkKey(prefix, targetUrl);
   await env.GALLERY_KV.put(key, "1", { expirationTtl: SIX_MONTHS_SECONDS });
 }
 
-async function filterUnmarkedUrls(env, prefix, cleanQuery, items, urlExtractor) {
+async function filterUnmarkedUrls<T>(
+  env: Env,
+  prefix: "u" | "s",
+  items: T[],
+  urlExtractor: (item: T) => string
+): Promise<T[]> {
   if (items.length === 0) return [];
   const checks = await Promise.all(
     items.map(async (item) => {
       const targetUrl = urlExtractor(item);
-      const marked = await isKeyMarked(env, prefix, cleanQuery, targetUrl);
+      const marked = await isKeyMarked(env, prefix, targetUrl);
       return marked ? null : item;
     })
   );
-  return checks.filter(Boolean);
+  return checks.filter((item): item is T => item !== null);
 }
 
-function computeBayesianDomainScore(stats) {
-  if (!stats) return 0;
+function computeBayesianDomainScore(stats?: DomainStats): number {
+  // בוסט חקירה לאתר חדש לגמרי שעדיין לא נסרק כדי שייבחן מול אתרים ותיקים
+  if (!stats || stats.pages_scanned === 0) return 38;
+
   const scanned = stats.pages_scanned || 0;
   const hits = stats.valid_galleries || 0;
   const subGalleries = stats.sub_gallery_links || 0;
@@ -111,11 +192,14 @@ function computeBayesianDomainScore(stats) {
   return Math.round((bayesianHitRate * 100 + subGalleryBonus + staticBonus) * 10) / 10;
 }
 
-async function getDomainProfiles(env, hostnames) {
+async function getDomainProfiles(
+  env: Env,
+  hostnames: string[]
+): Promise<Record<string, DomainStats>> {
   const uniqueHosts = Array.from(new Set(hostnames));
   const entries = await Promise.all(
-    uniqueHosts.map(async (host) => {
-      const data = await env.GALLERY_KV.get(`dom:${host}`, { type: "json" });
+    uniqueHosts.map(async (host): Promise<[string, DomainStats]> => {
+      const data = await env.GALLERY_KV.get<DomainStats>(`dom:${host}`, { type: "json" });
       return [
         host,
         data || { pages_scanned: 0, valid_galleries: 0, sub_gallery_links: 0, static_html_pages: 0 },
@@ -125,21 +209,25 @@ async function getDomainProfiles(env, hostnames) {
   return Object.fromEntries(entries);
 }
 
-async function updateDomainProfilesAndLeaderboard(env, domainDeltas) {
+async function updateDomainProfilesAndLeaderboard(
+  env: Env,
+  domainDeltas: Record<string, DomainStats>
+): Promise<void> {
   const hosts = Object.keys(domainDeltas);
   if (hosts.length === 0) return;
 
   const existing = await getDomainProfiles(env, hosts);
-  let eliteList = (await env.GALLERY_KV.get("elite_domains", { type: "json" })) || [];
-  const eliteMap = new Map(eliteList.map((e) => [e.host, e.score]));
+  const eliteList =
+    (await env.GALLERY_KV.get<EliteDomain[]>("elite_domains", { type: "json" })) || [];
+  const eliteMap = new Map<string, number>(eliteList.map((e) => [e.host, e.score]));
 
-  const writeTasks = [];
+  const writeTasks: Promise<void>[] = [];
 
   for (const host of hosts) {
     const prev = existing[host];
     const delta = domainDeltas[host];
 
-    const updated = {
+    const updated: DomainStats = {
       pages_scanned: (prev.pages_scanned || 0) + (delta.pages_scanned || 0),
       valid_galleries: (prev.valid_galleries || 0) + (delta.valid_galleries || 0),
       sub_gallery_links: (prev.sub_gallery_links || 0) + (delta.sub_gallery_links || 0),
@@ -158,7 +246,7 @@ async function updateDomainProfilesAndLeaderboard(env, domainDeltas) {
     }
   }
 
-  const sortedElite = Array.from(eliteMap.entries())
+  const sortedElite: EliteDomain[] = Array.from(eliteMap.entries())
     .map(([host, score]) => ({ host, score }))
     .sort((a, b) => b.score - a.score)
     .slice(0, 15);
@@ -167,10 +255,11 @@ async function updateDomainProfilesAndLeaderboard(env, domainDeltas) {
   await Promise.all(writeTasks);
 }
 
-async function fetchCandidateSiteUrls(userQuery, env) {
-  const searchQuery = `${userQuery} gallery`;
+async function fetchCandidateSiteUrls(userQuery: string, env: Env): Promise<string[]> {
+  const randomSuffix = SEARCH_SUFFIXES[Math.floor(Math.random() * SEARCH_SUFFIXES.length)];
+  const searchQuery = `${userQuery} ${randomSuffix}`;
 
-  // 1. עדיפות ראשונה: שימוש פנימי ב-Worker החיפוש הסטנדרטי שכבר קיים אצלך (Service Binding)
+  // 1. עדיפות ראשונה: שימוש פנימי ב-Worker החיפוש הסטנדרטי (Service Binding)
   if (env.SEARCH_WORKER) {
     try {
       const res = await env.SEARCH_WORKER.fetch(
@@ -178,11 +267,13 @@ async function fetchCandidateSiteUrls(userQuery, env) {
         { signal: AbortSignal.timeout(8000) }
       );
       if (res.ok) {
-        const data = await res.json();
-        const results = Array.isArray(data) ? data : data.results || data.urls || [];
+        const data = (await res.json()) as any;
+        const results: any[] = Array.isArray(data)
+          ? data
+          : data.results || data.urls || [];
         const urls = results
-          .map((item) => (typeof item === "string" ? item : item.url))
-          .filter(Boolean);
+          .map((item) => (typeof item === "string" ? item : item?.url))
+          .filter((u): u is string => Boolean(u));
         if (urls.length > 0) return urls;
       }
     } catch (_) {}
@@ -200,14 +291,16 @@ async function fetchCandidateSiteUrls(userQuery, env) {
         body: JSON.stringify({
           query: searchQuery,
           search_depth: "basic",
-          max_results: 8,
+          max_results: 15,
         }),
         signal: AbortSignal.timeout(8000),
       });
 
       if (searchResponse.ok) {
-        const searchData = await searchResponse.json();
-        return (searchData.results || []).map((r) => r.url).filter(Boolean);
+        const searchData = (await searchResponse.json()) as { results?: { url?: string }[] };
+        return (searchData.results || [])
+          .map((r) => r.url)
+          .filter((u): u is string => Boolean(u));
       }
     } catch (_) {}
   }
@@ -215,36 +308,31 @@ async function fetchCandidateSiteUrls(userQuery, env) {
   return [];
 }
 
-async function processGalleryToolRequest(userQuery, forceRefresh, env) {
+async function processGalleryToolRequest(
+  userQuery: string,
+  forceRefresh: boolean,
+  env: Env
+) {
   const cleanQuery = userQuery.toLowerCase().replace(/\s+/g, "_");
   const poolKey = `pool:${cleanQuery}`;
 
-  let poolRaw = await env.GALLERY_KV.get(poolKey, { type: "json" });
-  let pool = Array.isArray(poolRaw) ? poolRaw : [];
+  const poolRaw = await env.GALLERY_KV.get<PoolItem[]>(poolKey, { type: "json" });
+  let pool: PoolItem[] = Array.isArray(poolRaw) ? poolRaw : [];
 
-  pool = await filterUnmarkedUrls(env, "u", cleanQuery, pool, (item) => item.url);
+  pool = await filterUnmarkedUrls(env, "u", pool, (item) => item.url);
 
   let triggeredNewSearch = false;
 
   if (forceRefresh || pool.length < REFILL_THRESHOLD) {
     triggeredNewSearch = true;
 
-    const eliteList = (await env.GALLERY_KV.get("elite_domains", { type: "json" })) || [];
-    const topEliteHosts = eliteList.slice(0, 3).map((e) => e.host);
-
-    const scrapeResult = await runRankedGalleryScraper(
-      userQuery,
-      cleanQuery,
-      env,
-      topEliteHosts
-    );
+    const scrapeResult = await runRankedGalleryScraper(userQuery, env);
 
     const existingPoolUrls = new Set(pool.map((i) => i.url));
     for (const gallery of scrapeResult.galleries) {
       const freshImages = await filterUnmarkedUrls(
         env,
         "u",
-        cleanQuery,
         gallery.images,
         (imgUrl) => imgUrl
       );
@@ -267,7 +355,7 @@ async function processGalleryToolRequest(userQuery, forceRefresh, env) {
   if (selectedBatch.length > 0) {
     await Promise.all([
       env.GALLERY_KV.put(poolKey, JSON.stringify(remainingPool)),
-      ...selectedBatch.map((item) => markKeyFor6Months(env, "u", cleanQuery, item.url)),
+      ...selectedBatch.map((item) => markKeyFor6Months(env, "u", item.url)),
     ]);
   }
 
@@ -281,7 +369,7 @@ async function processGalleryToolRequest(userQuery, forceRefresh, env) {
   };
 }
 
-function scoreLink(linkUrl) {
+function scoreLink(linkUrl: string): number {
   try {
     const path = new URL(linkUrl).pathname.toLowerCase();
     let score = 0;
@@ -305,7 +393,7 @@ function scoreLink(linkUrl) {
   }
 }
 
-async function streamParsePage(targetUrl) {
+async function streamParsePage(targetUrl: string): Promise<ParsedPage> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 5500);
 
@@ -325,8 +413,8 @@ async function streamParsePage(targetUrl) {
     }
 
     const baseUrl = new URL(targetUrl);
-    const imagesSet = new Set();
-    const linksSet = new Set();
+    const imagesSet = new Set<string>();
+    const linksSet = new Set<string>();
     let rawImgTagsCount = 0;
 
     const badKeywords = [
@@ -424,17 +512,16 @@ async function streamParsePage(targetUrl) {
   }
 }
 
-async function runRankedGalleryScraper(userQuery, cleanQuery, env, topEliteHosts) {
+async function runRankedGalleryScraper(userQuery: string, env: Env) {
   const TARGET_GALLERIES = 4;
-  const validGalleries = [];
+  const validGalleries: GalleryResult[] = [];
+  const galleriesPerDomain: Record<string, number> = {};
   let subrequestsCount = 0;
   const MAX_SUBREQUESTS = 40;
 
   subrequestsCount++;
   const searchUrls = await fetchCandidateSiteUrls(userQuery, env);
-
-  const eliteEntryUrls = topEliteHosts.map((host) => `https://${host}/`);
-  const combinedCandidates = Array.from(new Set([...eliteEntryUrls, ...searchUrls]));
+  const combinedCandidates = Array.from(new Set(searchUrls));
 
   const candidateHosts = combinedCandidates
     .map((u) => {
@@ -444,7 +531,7 @@ async function runRankedGalleryScraper(userQuery, cleanQuery, env, topEliteHosts
         return null;
       }
     })
-    .filter(Boolean);
+    .filter((h): h is string => Boolean(h));
 
   const domainProfiles = await getDomainProfiles(env, candidateHosts);
 
@@ -460,8 +547,14 @@ async function runRankedGalleryScraper(userQuery, cleanQuery, env, topEliteHosts
     .filter((item) => item.host && item.score > -40)
     .sort((a, b) => b.score - a.score);
 
-  const domainDeltas = {};
-  const recordDelta = (host, pages, hits, subLinks, staticPages) => {
+  const domainDeltas: Record<string, DomainStats> = {};
+  const recordDelta = (
+    host: string,
+    pages: number,
+    hits: number,
+    subLinks: number,
+    staticPages: number
+  ) => {
     if (!domainDeltas[host]) {
       domainDeltas[host] = {
         pages_scanned: 0,
@@ -484,6 +577,10 @@ async function runRankedGalleryScraper(userQuery, cleanQuery, env, topEliteHosts
       break;
     }
 
+    if ((galleriesPerDomain[host] || 0) >= MAX_GALLERIES_PER_DOMAIN) {
+      continue;
+    }
+
     subrequestsCount++;
     const mainPage = await streamParsePage(siteUrl);
 
@@ -495,27 +592,30 @@ async function runRankedGalleryScraper(userQuery, cleanQuery, env, topEliteHosts
       mainPage.isStaticFriendly ? 1 : 0
     );
 
-    const isMainPageScanned = await isKeyMarked(env, "s", cleanQuery, siteUrl);
-    if (
-      !isMainPageScanned &&
-      mainPage.images.length >= 12 &&
-      mainPage.images.length <= 35
-    ) {
-      await markKeyFor6Months(env, "s", cleanQuery, siteUrl);
-      recordDelta(host, 0, 1, 0, 0);
-      validGalleries.push({
-        source_site: siteUrl,
-        gallery_url: siteUrl,
-        image_count: mainPage.images.length,
-        images: mainPage.images,
-      });
-      if (validGalleries.length >= TARGET_GALLERIES) break;
+    const isMainPageScanned = await isKeyMarked(env, "s", siteUrl);
+    if (!isMainPageScanned) {
+      await markKeyFor6Months(env, "s", siteUrl);
+      if (mainPage.images.length >= 12 && mainPage.images.length <= 35) {
+        recordDelta(host, 0, 1, 0, 0);
+        validGalleries.push({
+          source_site: siteUrl,
+          gallery_url: siteUrl,
+          image_count: mainPage.images.length,
+          images: mainPage.images,
+        });
+        galleriesPerDomain[host] = (galleriesPerDomain[host] || 0) + 1;
+        if (
+          validGalleries.length >= TARGET_GALLERIES ||
+          galleriesPerDomain[host] >= MAX_GALLERIES_PER_DOMAIN
+        ) {
+          continue;
+        }
+      }
     }
 
     const unscannedLinks = await filterUnmarkedUrls(
       env,
       "s",
-      cleanQuery,
       mainPage.links.slice(0, 20),
       (l) => l
     );
@@ -525,7 +625,8 @@ async function runRankedGalleryScraper(userQuery, cleanQuery, env, topEliteHosts
     for (let i = 0; i < topCandidates.length; i += 5) {
       if (
         validGalleries.length >= TARGET_GALLERIES ||
-        subrequestsCount >= MAX_SUBREQUESTS
+        subrequestsCount >= MAX_SUBREQUESTS ||
+        (galleriesPerDomain[host] || 0) >= MAX_GALLERIES_PER_DOMAIN
       ) {
         break;
       }
@@ -534,7 +635,7 @@ async function runRankedGalleryScraper(userQuery, cleanQuery, env, topEliteHosts
       subrequestsCount += batch.length;
 
       await Promise.all(
-        batch.map((u) => markKeyFor6Months(env, "s", cleanQuery, u))
+        batch.map((u) => markKeyFor6Months(env, "s", u))
       );
 
       const results = await Promise.all(
@@ -553,7 +654,13 @@ async function runRankedGalleryScraper(userQuery, cleanQuery, env, topEliteHosts
           parsed.isStaticFriendly ? 1 : 0
         );
 
-        if (validGalleries.length >= TARGET_GALLERIES) break;
+        if (
+          validGalleries.length >= TARGET_GALLERIES ||
+          (galleriesPerDomain[host] || 0) >= MAX_GALLERIES_PER_DOMAIN
+        ) {
+          break;
+        }
+
         if (parsed.images.length >= 12 && parsed.images.length <= 35) {
           recordDelta(host, 0, 1, 0, 0);
           validGalleries.push({
@@ -562,6 +669,7 @@ async function runRankedGalleryScraper(userQuery, cleanQuery, env, topEliteHosts
             image_count: parsed.images.length,
             images: parsed.images,
           });
+          galleriesPerDomain[host] = (galleriesPerDomain[host] || 0) + 1;
         }
       }
     }
